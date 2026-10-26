@@ -7,3 +7,9 @@ tools
 sharedfile
 __pycache__
 REPORT.md
+paper
+*.zip
+*.sh
+logs
+*.txt
+*.json

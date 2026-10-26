@@ -83,6 +83,23 @@ class EEGAETrainer(BaseTrainer):
         self.stride         = self.json_dict["stride"]
         self.sdsc_lambda    = self.json_dict["sdsc_lambda"]
         self.sim_lambda     = self.json_dict["sim_lambda"]
+        # How Stage-1 splits the latent across the two CLIP targets.
+        #   "token_split" (default): token0 -> image contrastive, tokens 1:77 -> text.
+        #   "mean" (the preprint, Eq. 4): mean-pooled latent -> image contrastive, all 77
+        #     tokens -> text. Stage-2's ip_adapter_input MUST agree with this, or the
+        #     IP-Adapter is fed a vector Stage-1 never aligned to CLIP image space.
+        self.stage1_align_mode   = self.json_dict.get("stage1_align_mode", "token_split")
+        assert self.stage1_align_mode in ("token_split", "mean")
+        # "lambda" (default, explicit weights) or "awl" (the preprint's learned weighting).
+        self.stage1_loss_combine = self.json_dict.get("stage1_loss_combine", "lambda")
+        assert self.stage1_loss_combine in ("lambda", "awl")
+        # In-batch false-negative masking for the contrastive term: "none" (default),
+        # "image" (same stimulus) or "class" (same category). Needed on low-diversity
+        # sets -- TVIZ has 534 stimuli over 10 classes, so unmasked the term is pinned at
+        # chance and the conditioning vector never becomes discriminative.
+        self.contrastive_mask = self.json_dict.get("contrastive_mask", "none")
+        assert self.contrastive_mask in ("none", "image", "class")
+        assert self.stage1_loss_combine in ("lambda", "awl")
         self.img_size       = self.json_dict["img_size"]
         self.global_attn    = bool(self.json_dict["global_attn"])
         # Contrastive-style augmentation (applied to encoder INPUT only; recon target stays the
@@ -136,6 +153,14 @@ class EEGAETrainer(BaseTrainer):
         
 
         
+    def _group_idx(self, names, gpu):
+        """Row -> group id for contrastive false-negative masking (None disables it)."""
+        if self.contrastive_mask == "none" or self.sim_mode != "con":
+            return None
+        keys = [n.split("_")[0] for n in names] if self.contrastive_mask == "class" else list(names)
+        uniq = {k: i for i, k in enumerate(dict.fromkeys(keys))}
+        return torch.tensor([uniq[k] for k in keys], device=gpu)
+
     def _get_embeds(self, names, image, ori_img, gpu):
         # Cached path: look up precomputed CLIP-text / CLIP-image embeds by image name.
         if self.embed_cache is not None:
@@ -220,9 +245,18 @@ class EEGAETrainer(BaseTrainer):
                     # CLIP-style token split: token0 -> image contrastive (free, discriminative);
                     # tokens 1:77 (76) -> text MSE/cosine (SD cross-attn compatible). Decoupling
                     # stops text-MSE from collapsing the contrastive token.
-                    sim_loss    = self.sim(latent[:, 0, :], image_embed) + self.eps
-                    cos_loss    = (1 - self.cos_loss(latent[:, 1:, :], text_embed[:, 1:, :])).mean()
-                    align_loss  =  self.mse(latent[:, 1:, :], text_embed[:, 1:, :])
+                    if self.stage1_align_mode == "mean":
+                        _gi = self._group_idx(data["name"], gpu)
+                        sim_loss    = (self.sim(latent.mean(1), image_embed, group_idx=_gi)
+                                       if _gi is not None else self.sim(latent.mean(1), image_embed)) + self.eps
+                        cos_loss    = (1 - self.cos_loss(latent, text_embed)).mean()
+                        align_loss  =  self.mse(latent, text_embed)
+                    else:
+                        _gi = self._group_idx(data["name"], gpu)
+                        sim_loss    = (self.sim(latent[:, 0, :], image_embed, group_idx=_gi)
+                                       if _gi is not None else self.sim(latent[:, 0, :], image_embed)) + self.eps
+                        cos_loss    = (1 - self.cos_loss(latent[:, 1:, :], text_embed[:, 1:, :])).mean()
+                        align_loss  =  self.mse(latent[:, 1:, :], text_embed[:, 1:, :])
 
                     # Reconstrution loss
                     rec_loss    = self.mse(rec, eeg)
@@ -230,7 +264,10 @@ class EEGAETrainer(BaseTrainer):
                     # Explicit weights (NOT awl): awl down-weights the contrastive term as it
                     # plateaus, suppressing it. Diagnostic showed token0 InfoNCE learns strongly
                     # (top-1 ~0.18) when given real gradient -> make sim prominent via sim_lambda.
-                    loss        = self.sdsc_lambda * sdsc_loss + self.sim_lambda * sim_loss + cos_loss + rec_loss + align_loss
+                    if self.stage1_loss_combine == "awl":
+                        loss    = self.awl(sdsc_loss, sim_loss, cos_loss, rec_loss, align_loss)
+                    else:
+                        loss    = self.sdsc_lambda * sdsc_loss + self.sim_lambda * sim_loss + cos_loss + rec_loss + align_loss
                     # loss        =   self.sdsc_lambda * sdsc_loss + self.sim_lambda * sim_loss + cos_loss  + rec_loss + align_loss
 
                     mse         = self.mse(rec, eeg)
@@ -294,8 +331,16 @@ class EEGAETrainer(BaseTrainer):
                 latent      = latent.permute(0, 2, 1)
                 text_embed, image_embed = self._get_embeds(data['name'], image, ori_img, gpu)
                 # Feature Alignment
-                sim_loss    = self.sim(latent[:, 0, :], image_embed) + self.eps
-                cos_loss    = (1 - self.cos_loss(latent[:, 1:, :], text_embed[:, 1:, :])).mean()
+                if self.stage1_align_mode == "mean":
+                    _gi = self._group_idx(data["name"], gpu)
+                    sim_loss    = (self.sim(latent.mean(1), image_embed, group_idx=_gi)
+                                   if _gi is not None else self.sim(latent.mean(1), image_embed)) + self.eps
+                    cos_loss    = (1 - self.cos_loss(latent, text_embed)).mean()
+                else:
+                    _gi = self._group_idx(data["name"], gpu)
+                    sim_loss    = (self.sim(latent[:, 0, :], image_embed, group_idx=_gi)
+                                   if _gi is not None else self.sim(latent[:, 0, :], image_embed)) + self.eps
+                    cos_loss    = (1 - self.cos_loss(latent[:, 1:, :], text_embed[:, 1:, :])).mean()
                 align_loss  =  self.mse(latent[:, 1:, :], text_embed[:, 1:, :])
                 
                 # Reconstrution loss

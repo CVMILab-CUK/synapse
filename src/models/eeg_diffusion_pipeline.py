@@ -260,7 +260,9 @@ class EEGDiffusionPipeline(DiffusionPipeline, StableDiffusionMixin):
                 base = base.repeat_interleave(num_images_per_prompt, dim=0)
                 base = torch.cat([torch.zeros_like(base), base])          # uncond + cond
             else:
-                base = eeg_embeddings[:, 0, :]                            # token0 (matches training; was mean bug)
+                # Same helper the trainer uses, so inference cannot disagree with training.
+                cm = getattr(self.cond_models, "module", self.cond_models)   # unwrap DDP
+                base = cm.ip_vector(eeg_embeddings)
             eeg_adaption_embeddings = self.ip_adaption_modules(base)
             eeg_embeddings          = torch.cat([eeg_embeddings, eeg_adaption_embeddings], dim=1)
             # eeg_embeddings = self.ip_adaption_modules(eeg_embeddings)
