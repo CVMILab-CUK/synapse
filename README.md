@@ -123,3 +123,6 @@ If you have any questions, please contact dlwpdud@catholic.ac.kr -->
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=CVMILab-CUK/synapse&type=date&legend=top-left)](https://www.star-history.com/#CVMILab-CUK/synapse&type=date&legend=top-left)
+## License
+
+This repository is released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [LICENSE](LICENSE). Base models and datasets keep their own licenses.

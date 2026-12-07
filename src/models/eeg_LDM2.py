@@ -145,30 +145,60 @@ class cond_stage_model2(nn.Module):
                  n_head:int              = 64,
                  dff_factor:int          = 2,
                  stride:int              = 4,
-                 global_attn:bool        = False):
+                 global_attn:bool        = False,
+                 real_channels:int       = None,
+                 cond_encoder:str        = "unet",
+                 ip_adapter_input:str    = "token0",
+                 ip_adapter_normalize:bool = False):
         super().__init__()
         assert os.path.exists(pre_path) or pre_path is None, f"Check your ckpt path"
-        # prepare pretrained AE 
-        self.model = eeg_encoder( in_seq = in_seq, 
-                        in_channels = in_channels, 
+        assert ip_adapter_input in ("token0", "mean"), f"ip_adapter_input must be token0|mean, got {ip_adapter_input}"
+        self.cond_encoder = cond_encoder
+        # Which vector is handed to the IP-Adapter as the "image prompt".
+        # It must be the one Stage-1 aligned to CLIP *image* space, and that differs by
+        # recipe: the arXiv/Sensors preprint pooled the whole latent (Eq. 4, mean), while
+        # the token-split recipe used by the current trainer and by NiceEncoderSeq aligns
+        # token0 alone. Feeding the wrong one silently breaks the image pathway, and on
+        # CVPR40 the token split measurably degrades results, so this stays selectable
+        # rather than hard-coded.
+        self.ip_adapter_input = ip_adapter_input
+        # The NICE path already unit-norms token0 inside forward; the AE path feeds a raw
+        # mean whose scale follows CLIP-text (norm ~31). Normalising makes the IP-Adapter
+        # input scale-free and identical in spirit across both encoders.
+        self.ip_adapter_normalize = ip_adapter_normalize
+        if cond_encoder == "nice":
+            # transfer-ready NICE contrastive encoder: emits a 78x1024 sequence directly.
+            # C must match the dataset's EEG channel count (CVPR40=128, THINGS=63) or the
+            # spatial conv weights won't load; nsub is irrelevant at inference (s=None).
+            from models.nice_encoder import NiceEncoderSeq
+            # nsub=0 -> no subject embedding: at inference s=None so the subject bias is never used,
+            # and dropping the param lets ANY dataset's checkpoint load (sub.weight becomes an unexpected
+            # key, ignored) regardless of its subject count (CVPR40=6, THINGS=10, TVIZ=24). A size
+            # mismatch on a present key would raise even under strict=False, so the param must be absent.
+            self.model = NiceEncoderSeq(C=in_channels, nsub=0, w=192)
+        else:
+            # prepare pretrained AE
+            self.model = eeg_encoder( in_seq = in_seq,
+                        in_channels = in_channels,
                         out_channels = out_channels,
                         out_seq = out_seq,
-                        dims = dims, 
-                        shortcut = shortcut, 
-                        dropout = dropout, 
+                        dims = dims,
+                        shortcut = shortcut,
+                        dropout = dropout,
                         groups = groups,
-                        layer_mode = layer_mode,  
-                        block_mode = block_mode, 
+                        layer_mode = layer_mode,
+                        block_mode = block_mode,
                         down_mode = down_mode,
-                        pos_mode = pos_mode, 
-                        n_layer =n_layer, 
+                        pos_mode = pos_mode,
+                        n_layer =n_layer,
                         n_head = n_head,
                         dff_factor= dff_factor,
-                        stride = stride, 
+                        stride = stride,
                         skip_mode= skip_mode,
-                        global_attn=global_attn)
+                        global_attn=global_attn,
+                        real_channels=real_channels)
         if pre_path:
-            state_dict = torch.load(pre_path)
+            state_dict = torch.load(pre_path, weights_only=False)
             m, u = self.model.load_state_dict(state_dict["net"], strict=False)
             print('missing keys:', u)
             print('unexpectesc keys:', m)
@@ -178,11 +208,31 @@ class cond_stage_model2(nn.Module):
         return self.type
         
     def forward(self, x):
-        # n, c, w = x.shape
-        # print(x.get_device())
-        # print(x.get_device())
-        latent, _ = self.model(x)
+        if self.cond_encoder == "nice":
+            _, seq = self.model(x, None)      # NiceEncoderSeq -> (token0, [B,77,1024])
+            # token0 fed the retrieval InfoNCE as F.normalize(z0): only its DIRECTION was trained,
+            # its magnitude is arbitrary (norm~67). Feed the same unit-norm token0 the retrieval
+            # signal lives in, so the IP-Adapter sees a retrieval-consistent, bounded input and
+            # Stage2 does not diverge on the raw norm-67 scale. tokens 1:76 keep their CLIP-text scale.
+            seq = torch.cat([F.normalize(seq[:, :1, :], dim=-1), seq[:, 1:, :]], dim=1)
+            return seq
+        # TVIZ stores its EEG as fp16 (build_tviz: eeg(45390,512,128) fp16) while CVPR40 and
+        # THINGS-EEG2 are fp32, and this encoder's frozen Conv1d weights are fp32, so an
+        # uncast fp16 batch raises "Input type (c10::Half) and bias type (float)".
+        # NiceEncoderSeq already casts on entry; do the same here so both encoders accept
+        # any dataset's dtype.
+        latent, _ = self.model(x.float())
         return latent.permute(0, 2, 1)
+
+    def ip_vector(self, seq):
+        """The [B, D] image-prompt vector for the IP-Adapter, given a [B, S, D] condition.
+
+        Training and inference must call this same method or they disagree silently --
+        that mismatch is exactly what happened when inference was left on mean() after
+        training moved to token0.
+        """
+        v = seq.mean(dim=1) if self.ip_adapter_input == "mean" else seq[:, 0, :]
+        return F.normalize(v, dim=-1) if self.ip_adapter_normalize else v
 
     def get_clip_loss(self, x, image_embeds):
         loss = 1 - torch.cosine_similarity(x.squeeze(), image_embeds, dim=-1).mean()
@@ -216,6 +266,11 @@ class eLDM2:
                  dff_factor:int          = 2,
                  stride:int              = 4,
                  global_attn:bool        = True,
+                 real_channels:int       = None,
+                 cond_encoder:str        = "unet",
+                 ip_adapter_input:str    = "token0",
+                 ip_adapter_normalize:bool = False,
+                 cond_encoder_train_mode:bool = False,
 
                  # Diffusers Settings
                  gradient_accumulation_steps:int = 1,
@@ -224,7 +279,9 @@ class eLDM2:
                  use_ema:bool                    = False,
                  foreach_ema:bool                = True,
                 #  model_id                        = "stabilityai/stable-diffusion-2-1-base",
-                 model_id                        = "stabilityai/stable-diffusion-2-1",
+                 # The official stabilityai/stable-diffusion-2-1 repo is now gated; allow
+                 # overriding via SD21_MODEL_ID env var (e.g. a non-gated faithful mirror).
+                 model_id                        = os.environ.get("SD21_MODEL_ID", "stabilityai/stable-diffusion-2-1"),
                  output_dir                      = "./ckpt_dir",
                  logging_dir                     = "./log",
                  revision:str                    = None,
@@ -282,10 +339,13 @@ class eLDM2:
                 model_id, subfolder="vae", revision=revision, variant=variant,
             )
 
-        self.cond_models = cond_stage_model2(pre_path, in_seq, in_channels, out_channels, out_seq, 
+        self.cond_models = cond_stage_model2(pre_path, in_seq, in_channels, out_channels, out_seq,
                                                   dims, shortcut, dropout, groups,layer_mode,
-                                                  block_mode, down_mode, pos_mode, skip_mode, 
-                                                  n_layer, n_head, dff_factor, stride, global_attn=global_attn)#.to(dtype=torch.float16) # Chnage for my EEG Models
+                                                  block_mode, down_mode, pos_mode, skip_mode,
+                                                  n_layer, n_head, dff_factor, stride, global_attn=global_attn,
+                                                  real_channels=real_channels, cond_encoder=cond_encoder,
+                                                  ip_adapter_input=ip_adapter_input,
+                                                  ip_adapter_normalize=ip_adapter_normalize)#.to(dtype=torch.float16) # Chnage for my EEG Models
 
         self.unet = UNet2DConditionModel.from_pretrained(
             model_id, subfolder="unet", revision=non_ema_revision,
@@ -332,7 +392,14 @@ class eLDM2:
         self.unet.requires_grad_(True)
         for param in self.unet.parameters():
             param.requires_grad = True
-        self.cond_models.train()
+        # Frozen conditioning encoder: train() vs eval() is NOT cosmetic here. Measured on
+        # THINGS-EEG2, forcing eval() collapses the AE arm (GA top-5 0.1400 -> 0.0300,
+        # FID 83.77 -> 408.90) and degrades NICE (0.2250 -> 0.1500): the Dropout that
+        # train() keeps live (p=0.5 in the AE, 0.3 in NICE) acts as conditioning
+        # augmentation the UNet depends on. The preprint trained in train() mode.
+        # Default stays eval() so runs already in flight are unaffected; set
+        # "cond_encoder_train_mode": 1 in the config to restore the preprint behaviour.
+        self.cond_models.train() if cond_encoder_train_mode else self.cond_models.eval()
         self.unet.train()
         # For efficiency models
         self.unet.enable_gradient_checkpointing()
@@ -473,8 +540,12 @@ class eLDM2:
                 elif "module."+name in cond_weights:
                     param.data.copy_(cond_weights["module."+name])
             
-        # Initialize for pretrained ema
-        if self.use_ema:
+        # Initialize for pretrained ema.
+        # ema_path is None when the caller has already loaded the EMA weights into
+        # self.unet itself (tools/eval_ga5.py does this via --ema). Guarding here rather
+        # than loading unconditionally: without it that call raises TypeError, and the
+        # chain scripts run past the failure and record an empty result.
+        if self.use_ema and ema_path is not None:
             ema_weights  = load_file(ema_path)
 
             self.ema_unet = copy(self.unet)
